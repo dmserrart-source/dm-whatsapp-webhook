@@ -1,0 +1,19 @@
+# Render — DM Serralheria Artística / WhatsApp webhook
+# Plano escolhido pelo David: gratuito.
+# No gratuito o serviço dorme após 15 min sem tráfego e demora ~1 min para acordar.
+# A Meta reenvia a mensagem se a primeira tentativa falhar, então ela não se perde — só pode atrasar.
+# Mitigação: pingar /health a cada 10 min para manter acordado (cabe nas 750h gratuitas/mês para um serviço).
+services:
+  - type: web
+    name: dm-whatsapp-webhook
+    env: python
+    plan: free
+    buildCommand: "python3 -m py_compile server.py"
+    startCommand: "python3 server.py"
+    envVars:
+      - key: VERIFY_TOKEN
+        sync: false
+      - key: APP_SECRET
+        sync: false
+      - key: PORT
+        value: "10000"
