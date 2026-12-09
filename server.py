@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """Receptor de webhook do WhatsApp Business — DM Serralheria Artística.
 
-Só recebe e grava as mensagens que a Meta envia. Não envia nada sozinho:
-o envio continua sendo feito pela Muse, sob comando, via Graph API.
+Recebe as mensagens que a Meta envia, grava em events.jsonl e envia a
+primeira resposta automática (rascunhos aprovados pelo David em 09/12/2026).
+A primeira resposta é só a abertura: a conversa de acompanhamento — as
+próximas perguntas e a coleta das informações do cliente e do trabalho —
+é feita pela Muse, lendo os eventos gravados.
+
+A abordagem da conversa é acolhedora e vendedora: entender o cliente,
+fazer ele falar mais sobre o que precisa e ajudar a vender, passando a
+posição de uma empresa que se preocupa com o cliente e com o projeto.
 
 Configuração — tudo por variável de ambiente, nunca fixo no código:
-  VERIFY_TOKEN  token inventado por você, o mesmo que será colado na Meta
-  APP_SECRET    app secret do app DM SERRALHERIA - MUSE (no cofre, nunca no chat)
-  PORT          porta local (padrão: 8000)
-  EVENTS_FILE   arquivo JSONL dos eventos (padrão: events.jsonl, ao lado deste arquivo)
+  VERIFY_TOKEN    token inventado por você, o mesmo que será colado na Meta
+  APP_SECRET      app secret do app DM SERRALHERIA - MUSE (no cofre, nunca no chat)
+  WHATSAPP_TOKEN  token do System User muse-dm, para enviar as respostas
+                  (no cofre / no Render; sem ele, o servidor só grava)
+  PORT            porta local (padrão: 8000)
+  EVENTS_FILE     arquivo JSONL dos eventos (padrão: events.jsonl, ao lado deste arquivo)
 
 Como rodar:
-  VERIFY_TOKEN=SEU_TOKEN APP_SECRET=SEU_SECRET python3 server.py
+  VERIFY_TOKEN=SEU_TOKEN APP_SECRET=SEU_SECRET WHATSAPP_TOKEN=SEU_TOKEN_WA python3 server.py
 
 Endpoints:
   GET  /webhook  verificação da Meta (handshake)
@@ -23,13 +32,54 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
-from datetime import datetime, timezone
+import threading
+import unicodedata
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EVENTS_FILE = os.environ.get("EVENTS_FILE") or os.path.join(BASE_DIR, "events.jsonl")
+REPLIED_FILE = os.path.join(os.path.dirname(EVENTS_FILE) or ".", "replied.json")
+
+# Graph API v22.0 — número da DM (Phone Number ID 977733069522343).
+GRAPH_API_URL = "https://graph.facebook.com/v22.0/977733069522343/messages"
+
+# Hora de São Paulo com offset fixo UTC-3 (sem horário de verão desde 2019).
+SAO_PAULO_OFFSET = timezone(timedelta(hours=-3))
+
+# Rascunhos aprovados pelo David em 09/12/2026 — textos exatos, não mudar.
+RASCUNHOS = {
+    "dentro_horario": (
+        "Oi, tudo bem? Aqui é da DM Serralheria Artística. Pode me contar o que "
+        "você precisa? Se já tiver foto do local ou as medidas, pode mandar aqui "
+        "que já deixo tudo anotado."
+    ),
+    "fora_horario": (
+        "Oi, tudo bem? Aqui é da DM Serralheria Artística. Nosso horário é de "
+        "segunda a quinta das 8h às 17h e sexta das 8h às 16h, mas pode me contar "
+        "aqui o que você precisa que já deixo tudo anotado para a gente te "
+        "retornar no próximo horário. Se puder, manda foto do local e as medidas."
+    ),
+    "preco": (
+        "Consigo te passar certinho depois que o David ver as informações do "
+        "trabalho, porque o valor depende do material e da logística da "
+        "instalação. Me conta o que precisa e o local, com foto e medidas se "
+        "tiver, que já deixo tudo pronto para ele fechar o valor para você."
+    ),
+    "fim_semana": (
+        "Pode me contar o que precisa que já deixo tudo anotado. Atendimento de "
+        "fim de semana a gente confirma com o David, tá? Me manda foto do local, "
+        "medidas e o melhor horário para você."
+    ),
+}
+
+# Tipos de mensagem que recebem resposta automática: texto e mídia.
+MEDIA_TYPES = {"image", "audio", "video", "document"}
 
 
 def _now_iso() -> str:
@@ -73,6 +123,173 @@ def _msg_timestamp(ts) -> str:
     except (TypeError, ValueError):
         return ""
 
+
+# ---------------------------------------------------------------------------
+# Resposta automática
+# ---------------------------------------------------------------------------
+
+_PALAVRAS_PRECO = re.compile(r"\b(precos?|valor(es)?|quanto|custa|custo|orcamentos?)\b")
+
+
+def _sem_acento(texto: str) -> str:
+    """Minúsculas e sem acento, para comparar as palavras de preço."""
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto or "")
+        if unicodedata.category(c) != "Mn"
+    ).lower()
+
+
+def _data_hora_mensagem(msg: dict) -> datetime:
+    """Hora da mensagem em São Paulo (offset fixo UTC-3)."""
+    try:
+        dt = datetime.fromtimestamp(int(msg.get("timestamp")), tz=timezone.utc)
+    except (TypeError, ValueError):
+        dt = datetime.now(timezone.utc)
+    return dt.astimezone(SAO_PAULO_OFFSET)
+
+
+def _dentro_do_horario(dt_sp: datetime) -> bool:
+    """Horário de funcionamento: seg–qui 08:00–17:00, sex 08:00–16:00."""
+    dia = dt_sp.weekday()  # 0=segunda ... 6=domingo
+    if dia >= 5:
+        return False
+    if dia == 4:  # sexta
+        return 8 <= dt_sp.hour < 16
+    return 8 <= dt_sp.hour < 17
+
+
+def _escolher_rascunho(texto: str, dt_sp: datetime) -> str:
+    """Chave do rascunho, nesta prioridade: preço > fim de semana > fora do
+    horário > dentro do horário."""
+    if _PALAVRAS_PRECO.search(_sem_acento(texto)):
+        return "preco"
+    if dt_sp.weekday() >= 5:
+        return "fim_semana"
+    if not _dentro_do_horario(dt_sp):
+        return "fora_horario"
+    return "dentro_horario"
+
+
+def _load_replied() -> dict:
+    """Carrega {telefone: última_resposta_iso} de replied.json."""
+    try:
+        with open(REPLIED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+REPLIED = _load_replied()
+_REPLIED_LOCK = threading.Lock()
+
+
+def _save_replied() -> None:
+    with _REPLIED_LOCK:
+        tmp = REPLIED_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(REPLIED, f, ensure_ascii=False)
+        os.replace(tmp, REPLIED_FILE)
+
+
+def _ja_respondeu(telefone: str) -> bool:
+    """True se o remetente já recebeu resposta automática há menos de 24h."""
+    ultimo = REPLIED.get(telefone)
+    if not ultimo:
+        return False
+    try:
+        dt = datetime.fromisoformat(ultimo.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc) - dt) < timedelta(hours=24)
+
+
+def _marcar_respondido(telefone: str) -> None:
+    REPLIED[telefone] = _now_iso()
+    _save_replied()
+
+
+def _enviar_texto_whatsapp(telefone: str, corpo: str):
+    """Envia um texto pela Graph API. Retorna (ok, id_da_mensagem_ou_erro)."""
+    token = os.environ.get("WHATSAPP_TOKEN", "")
+    if not token:
+        return False, "WHATSAPP_TOKEN nao configurado"
+    payload = json.dumps({
+        "messaging_product": "whatsapp",
+        "to": telefone,
+        "type": "text",
+        "text": {"body": corpo},
+    }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        GRAPH_API_URL,
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            msgs = data.get("messages") or []
+            return True, (msgs[0].get("id", "") if msgs else "")
+    except urllib.error.HTTPError as e:
+        try:
+            detalhe = e.read().decode("utf-8", "replace")
+        except Exception:
+            detalhe = ""
+        return False, f"HTTP {e.code}: {detalhe}"
+    except Exception as e:  # timeout, DNS, rede...
+        return False, f"{type(e).__name__}: {e}"
+
+
+def _responder_automatico(wamid: str, telefone: str, texto: str, tipo: str,
+                          dt_sp: datetime) -> None:
+    """Envia a primeira resposta automática — no máximo 1 por remetente a
+    cada 24h. Se o envio falhar, não marca o remetente: a próxima mensagem
+    dele tenta de novo. Cada tentativa é registrada no events.jsonl."""
+    if not telefone or not wamid:
+        return
+    if tipo != "text" and tipo not in MEDIA_TYPES:
+        return
+    if _ja_respondeu(telefone):
+        print(f"Sem resposta automatica para {telefone}: ja respondeu ha menos de 24h.",
+              flush=True)
+        return
+    chave = _escolher_rascunho(texto, dt_sp)
+    corpo = RASCUNHOS[chave]
+    token = os.environ.get("WHATSAPP_TOKEN", "")
+    if not token:
+        print("AVISO: WHATSAPP_TOKEN nao configurado — mensagem gravada sem "
+              "resposta automatica.", flush=True)
+        return
+    ok, resultado = _enviar_texto_whatsapp(telefone, corpo)
+    _append_event({
+        "received_at": _now_iso(),
+        "evento": "auto_reply",
+        "wamid": wamid,
+        "chave_idempotencia": f"reply:{wamid}",
+        "telefone": telefone,
+        "texto": corpo,
+        "tipo": "auto_reply",
+        "rascunho": chave,
+        "envio_ok": ok,
+        "message_id": resultado if ok else "",
+        "erro": "" if ok else resultado,
+    })
+    if ok:
+        _marcar_respondido(telefone)
+        print(f"Resposta automatica enviada para {telefone} (rascunho {chave}).",
+              flush=True)
+    else:
+        print(f"FALHA ao enviar resposta automatica para {telefone}: {resultado}",
+              flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Servidor HTTP
+# ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # log simples, sem corpo de mensagem
@@ -177,6 +394,13 @@ class Handler(BaseHTTPRequestHandler):
                     if key:
                         SEEN.add(key)
                     received += 1
+                    # Primeira resposta automática (texto ou mídia, 1 por
+                    # remetente a cada 24h). Envio com timeout curto, antes
+                    # do 200 — se falhar, o evento já está gravado.
+                    _responder_automatico(
+                        wamid, msg.get("from", ""), texto, msg.get("type", ""),
+                        _data_hora_mensagem(msg),
+                    )
 
                 for st in value.get("statuses", []) or []:
                     sid = st.get("id", "")
@@ -211,6 +435,9 @@ def main() -> None:
         print("AVISO: VERIFY_TOKEN nao configurado — o handshake da Meta vai falhar.", flush=True)
     if not os.environ.get("APP_SECRET"):
         print("AVISO: APP_SECRET nao configurado — POSTs serao recusados.", flush=True)
+    if not os.environ.get("WHATSAPP_TOKEN"):
+        print("AVISO: WHATSAPP_TOKEN nao configurado — respostas automaticas "
+              "desativadas (eventos continuam sendo gravados).", flush=True)
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"Webhook ouvindo na porta {port} — eventos em {EVENTS_FILE}", flush=True)
     try:
